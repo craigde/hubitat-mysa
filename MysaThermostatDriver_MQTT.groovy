@@ -1,6 +1,6 @@
 /**
  * Mysa Thermostat MQTT Driver
- * Version: 2.4.1
+ * Version: 2.5.0
  * Author: Craig Dewar
  * Repository: https://github.com/craigdewar/hubitat-mysa
  *
@@ -22,6 +22,14 @@
  *  - AC-V1-*   : Mysa for AC (body.type: 2)
  *
  * Changelog:
+ *  v2.5.0 (2026-12-04)
+ *   - Mysa AC (AC-V1) support: off/auto/heat/cool/fan only/dry modes, fan speed
+ *     (auto/low/medium/high/max) and setCoolingSetpoint
+ *   - supportedThermostatModes/supportedThermostatFanModes are now sent as JSON
+ *     and refreshed on Initialize, so dashboards show the right buttons
+ *   - Baseboard/in-floor: unsupported modes are now ignored with a warning
+ *     instead of turning the thermostat off
+ *
  *  v2.4.1 (2026-11-17)
  *   - Quieter logging: MQTT message receipts moved to debug; added descriptionText logging toggle.
  *   - Debug logging turns itself off after 30 minutes
@@ -74,8 +82,11 @@ import groovy.json.JsonSlurper
 import groovy.json.JsonOutput
 import groovy.transform.Field
 
-@Field static final String DRIVER_VERSION = "2.4.1"
+@Field static final String DRIVER_VERSION = "2.5.0"
 @Field static final int REALTIME_TIMEOUT_SECONDS = 300
+// Mysa AC mode (md) and fan speed (fn) values, per bourquep's mysa-js-sdk
+@Field static final Map AC_MODES = [off: 1, auto: 2, heat: 3, cool: 4, "fan only": 5, dry: 6]
+@Field static final Map AC_FAN_SPEEDS = [auto: 1, low: 3, medium: 5, high: 7, max: 8]
 
 metadata {
     definition(name: "Mysa Thermostat MQTT", namespace: "craigde", author: "Craig Dewar") {
@@ -114,8 +125,6 @@ metadata {
 
 def installed() {
     logDebug "Installed"
-    sendEvent(name: "supportedThermostatModes", value: ["off", "heat"])
-    sendEvent(name: "supportedThermostatFanModes", value: [])
     sendEvent(name: "thermostatFanMode", value: "auto")
     initialize()
 }
@@ -137,6 +146,8 @@ def logsOff() {
 def initialize() {
     logDebug "Initializing..."
     
+    updateSupportedModes()
+    
     // Check if this device is the MQTT master
     if (getDataValue("mqttMaster") == "true") {
         logInfo "This device is the MQTT master - establishing WebSocket connection"
@@ -145,6 +156,22 @@ def initialize() {
     } else {
         sendEvent(name: "mqttStatus", value: "slave")
     }
+}
+
+// Dashboards build their mode and fan buttons from these (JSON lists).
+// Mysa AC supports more modes and fan speeds; baseboard/in-floor are heat only.
+private void updateSupportedModes() {
+    if (isAcDevice()) {
+        sendEvent(name: "supportedThermostatModes", value: JsonOutput.toJson(AC_MODES.keySet() as List))
+        sendEvent(name: "supportedThermostatFanModes", value: JsonOutput.toJson(AC_FAN_SPEEDS.keySet() as List))
+    } else {
+        sendEvent(name: "supportedThermostatModes", value: JsonOutput.toJson(["off", "heat"]))
+        sendEvent(name: "supportedThermostatFanModes", value: JsonOutput.toJson([]))
+    }
+}
+
+private boolean isAcDevice() {
+    return getDataValue("model")?.startsWith("AC-V1") ?: false
 }
 
 def uninstalled() {
@@ -579,7 +606,20 @@ def sendMqttPuback(int packetId) {
 
 def setHeatingSetpoint(temperature) {
     logInfo "setHeatingSetpoint: ${temperature}"
-    
+    sendSetpoint(temperature)
+}
+
+// Mysa AC has a single setpoint, used for heating and cooling
+def setCoolingSetpoint(temperature) {
+    if (!isAcDevice()) {
+        logWarn "Cooling setpoint not supported by this Mysa model"
+        return
+    }
+    logInfo "setCoolingSetpoint: ${temperature}"
+    sendSetpoint(temperature)
+}
+
+private void sendSetpoint(temperature) {
     def deviceId = getDataValue("mysaId")
     if (!deviceId) {
         logWarn "No device ID set"
@@ -608,7 +648,11 @@ def setThermostatMode(mode) {
         return
     }
     
-    def modeValue = (mode == "heat") ? 3 : 1
+    def modeValue = isAcDevice() ? AC_MODES[mode?.toString()] : [off: 1, heat: 3][mode?.toString()]
+    if (modeValue == null) {
+        logWarn "Mode '${mode}' not supported by this Mysa model"
+        return
+    }
     
     if (isMqttMaster() && state.mqttConnected != true) {
         parent?.childSetThermostatMode(device.deviceNetworkId, mode)
@@ -632,35 +676,52 @@ def off() {
 }
 
 def auto() {
-    logWarn "Auto mode not supported by Mysa"
+    setThermostatMode("auto")
 }
 
 def cool() {
-    logWarn "Cool mode not supported by Mysa"
+    setThermostatMode("cool")
 }
 
 def emergencyHeat() {
     logWarn "Emergency heat mode not supported by Mysa"
 }
 
-def setCoolingSetpoint(temperature) {
-    logWarn "Cooling setpoint not supported by Mysa"
-}
-
 def setThermostatFanMode(fanMode) {
-    logWarn "Fan mode not supported by Mysa"
+    if (!isAcDevice()) {
+        logWarn "Fan mode not supported by this Mysa model"
+        return
+    }
+    def fanValue = AC_FAN_SPEEDS[fanMode?.toString()]
+    if (fanValue == null) {
+        logWarn "Fan mode '${fanMode}' not supported; use one of ${AC_FAN_SPEEDS.keySet()}"
+        return
+    }
+    logInfo "setThermostatFanMode: ${fanMode}"
+    
+    def deviceId = getDataValue("mysaId")
+    if (!deviceId) {
+        logWarn "No device ID set"
+        return
+    }
+    if (isMqttMaster() && state.mqttConnected != true) {
+        logWarn "MQTT not connected, cannot set fan mode"
+        return
+    }
+    publishMqttCommand(deviceId, buildMysaCommand("fn", fanValue))
 }
 
 def fanAuto() {
-    logWarn "Fan mode not supported by Mysa"
+    setThermostatFanMode("auto")
 }
 
+// Mysa fan speeds are auto/low/medium/high/max; on and circulate have no equivalent
 def fanCirculate() {
-    logWarn "Fan mode not supported by Mysa"
+    logWarn "Fan circulate not supported by Mysa; use setThermostatFanMode with ${AC_FAN_SPEEDS.keySet()}"
 }
 
 def fanOn() {
-    logWarn "Fan mode not supported by Mysa"
+    logWarn "Fan on not supported by Mysa; use setThermostatFanMode with ${AC_FAN_SPEEDS.keySet()}"
 }
 
 /* =========================

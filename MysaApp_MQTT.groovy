@@ -1,6 +1,6 @@
 /**
  * Mysa Integration App with MQTT Support
- * Version: 2.6.1
+ * Version: 2.7.0
  * Author: Craig Dewar
  * Repository: https://github.com/craigdewar/hubitat-mysa
  *
@@ -15,6 +15,10 @@
  *  - Real-time MQTT updates via WebSocket
  *
  * Changelog:
+ *  v2.7.0 (2026-12-04)
+ *   - Mysa AC (AC-V1) support: auto/cool/fan only/dry modes, fan speed and
+ *     coolingSetpoint are reported from the device
+ *
  *  v2.6.1 (2026-11-13)
  *   - lastUpdate is no longer written as an event (only with debug logging
  *     on); the app page shows when each device last sent data instead
@@ -76,7 +80,10 @@ import javax.crypto.spec.SecretKeySpec
 import java.math.BigInteger
 import java.net.URLEncoder
 
-@Field static final String APP_VERSION = "2.6.1"
+@Field static final String APP_VERSION = "2.7.0"
+// Mysa mode (md) and AC fan speed (fn) values, per bourquep's mysa-js-sdk
+@Field static final Map MYSA_MODES = [1: "off", 2: "auto", 3: "heat", 4: "cool", 5: "fan only", 6: "dry"]
+@Field static final Map MYSA_FAN_SPEEDS = [1: "auto", 3: "low", 5: "medium", 7: "high", 8: "max"]
 // When each device last sent data. In memory only (not state or events) to
 // avoid a database write on every MQTT message.
 @Field static java.util.concurrent.ConcurrentHashMap lastReceivedAt = new java.util.concurrent.ConcurrentHashMap()
@@ -835,8 +842,7 @@ def updateChildFromStream(child, Map payload) {
     if (payload.SetPoint != null) {
         def setpointC = payload.SetPoint
         def setpoint = useFahrenheit ? celsiusToFahrenheit(setpointC) : setpointC
-        child.sendEvent(name: "heatingSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
-        child.sendEvent(name: "thermostatSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
+        sendSetpointEvents(child, setpoint, useFahrenheit)
     }
     
     // Humidity
@@ -874,8 +880,7 @@ def updateChildFromBody(child, Map body) {
     if (body.stpt != null) {
         def setpointC = body.stpt
         def setpoint = useFahrenheit ? celsiusToFahrenheit(setpointC) : setpointC
-        child.sendEvent(name: "heatingSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
-        child.sendEvent(name: "thermostatSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
+        sendSetpointEvents(child, setpoint, useFahrenheit)
     }
     
     // hum = humidity
@@ -906,6 +911,11 @@ def updateChildFromBody(child, Map body) {
         child.sendEvent(name: "dutyCycle", value: round(dutyCycle, 2))
     }
 
+    // mode = operating mode (Mysa AC status reports)
+    if (body.mode != null) {
+        applyMode(child, body.mode)
+    }
+
     // heatStat = heater relay status (0 = idle); prefer it over duty cycle for operating state
     if (body.heatStat != null) {
         child.sendEvent(name: "thermostatOperatingState", value: (body.heatStat > 0) ? "heating" : "idle")
@@ -926,21 +936,57 @@ def updateChildFromState(child, Map stateData) {
     if (stateData.sp != null) {
         def setpointC = stateData.sp
         def setpoint = useFahrenheit ? celsiusToFahrenheit(setpointC) : setpointC
-        child.sendEvent(name: "heatingSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
-        child.sendEvent(name: "thermostatSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
+        sendSetpointEvents(child, setpoint, useFahrenheit)
     }
     
-    // md = mode (1 = off, 3 = heat)
+    // md = mode (1 = off, 2 = auto, 3 = heat, 4 = cool, 5 = fan only, 6 = dry)
     if (stateData.md != null) {
-        def mode = (stateData.md == 3) ? "heat" : "off"
-        child.sendEvent(name: "thermostatMode", value: mode)
-        if (mode == "off") {
-            // No heat in off mode - don't wait for the next status report
-            child.sendEvent(name: "thermostatOperatingState", value: "idle")
+        applyMode(child, stateData.md)
+    }
+    
+    // fn = fan speed (AC only)
+    if (stateData.fn != null && MYSA_FAN_SPEEDS[stateData.fn as Integer]) {
+        child.sendEvent(name: "thermostatFanMode", value: MYSA_FAN_SPEEDS[stateData.fn as Integer])
+    }
+    
+    logDebug "Updated ${child.label} from state: sp=${stateData.sp}, md=${stateData.md}, fn=${stateData.fn}"
+}
+
+def isAcDevice(child) {
+    return child.getDataValue("model")?.startsWith("AC-V1")
+}
+
+// Mysa has a single setpoint. AC devices also report it as coolingSetpoint so
+// dashboards show it in cool mode.
+def sendSetpointEvents(child, setpoint, boolean useFahrenheit) {
+    def unit = useFahrenheit ? "°F" : "°C"
+    def value = Math.round(setpoint)
+    child.sendEvent(name: "heatingSetpoint", value: value, unit: unit)
+    child.sendEvent(name: "thermostatSetpoint", value: value, unit: unit)
+    if (isAcDevice(child)) {
+        child.sendEvent(name: "coolingSetpoint", value: value, unit: unit)
+    }
+}
+
+def applyMode(child, modeValue) {
+    def mode = MYSA_MODES[modeValue as Integer]
+    if (!mode) {
+        logDebug "Unknown mode ${modeValue} for ${child.label}"
+        return
+    }
+    child.sendEvent(name: "thermostatMode", value: mode)
+    if (mode == "off") {
+        // Nothing runs in off mode - don't wait for the next status report
+        child.sendEvent(name: "thermostatOperatingState", value: "idle")
+    } else if (isAcDevice(child)) {
+        // Mysa AC reports no compressor/duty data, so operating state follows
+        // the mode: it shows what the AC is set to do, not whether it is running.
+        // Auto and dry don't say which, so they leave it unchanged.
+        def opState = [heat: "heating", cool: "cooling", "fan only": "fan only"][mode]
+        if (opState) {
+            child.sendEvent(name: "thermostatOperatingState", value: opState)
         }
     }
-    
-    logDebug "Updated ${child.label} from state: sp=${stateData.sp}, md=${stateData.md}"
 }
 
 // Record when data was last received. Real-time status reports arrive every
@@ -960,8 +1006,7 @@ def updateChildSetpoint(child, BigDecimal setpointC) {
     def setpoint = useFahrenheit ? celsiusToFahrenheit(setpointC) : setpointC
     
     markUpdated(child)
-    child.sendEvent(name: "heatingSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
-    child.sendEvent(name: "thermostatSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
+    sendSetpointEvents(child, setpoint, useFahrenheit)
     
     logDebug "Updated ${child.label} setpoint to ${setpoint}"
 }
@@ -1023,8 +1068,7 @@ def updateChildDevice(child, Map stateData) {
     if (stateData.SetPoint?.v != null) {
         def setpointC = stateData.SetPoint.v
         def setpoint = useFahrenheit ? celsiusToFahrenheit(setpointC) : setpointC
-        child.sendEvent(name: "heatingSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
-        child.sendEvent(name: "thermostatSetpoint", value: Math.round(setpoint), unit: useFahrenheit ? "°F" : "°C")
+        sendSetpointEvents(child, setpoint, useFahrenheit)
     }
     
     if (stateData.Humidity?.v != null) {
@@ -1032,12 +1076,11 @@ def updateChildDevice(child, Map stateData) {
     }
     
     if (stateData.TstatMode?.v != null) {
-        def mode = stateData.TstatMode.v
-        def modeStr = (mode == 3) ? "heat" : "off"
-        child.sendEvent(name: "thermostatMode", value: modeStr)
+        applyMode(child, stateData.TstatMode.v)
     }
     
-    if (stateData.Duty?.v != null) {
+    // Duty is the heater duty cycle; AC operating state comes from the mode instead
+    if (stateData.Duty?.v != null && !isAcDevice(child)) {
         def duty = stateData.Duty.v
         def opState = (duty > 0) ? "heating" : "idle"
         child.sendEvent(name: "thermostatOperatingState", value: opState)

@@ -19,7 +19,7 @@ A complete Hubitat Elevation integration for Mysa smart thermostats with real-ti
 | BB-V2-0 | Mysa Baseboard V2 | 4 | ✅ Yes |
 | BB-V2-0-L | Mysa Baseboard V2 Lite | 5 | ❌ No |
 | INF-V1-0 | Mysa In-Floor V1 | 3 | ✅ Yes |
-| AC-V1-* | Mysa for AC | 2 | Varies |
+| AC-V1-* | Mysa for AC (mini-split / heat pump) | 2 | Varies |
 
 ## Requirements
 
@@ -95,6 +95,17 @@ The driver exposes standard Hubitat capabilities:
 | RelativeHumidityMeasurement | humidity | - |
 | PowerMeter | power | - |
 | Refresh | - | refresh |
+
+### Mysa for AC
+
+AC devices (AC-V1) also support:
+
+- **Modes:** off, auto, heat, cool, fan only, dry
+- **Fan speed:** auto, low, medium, high, max (`setThermostatFanMode`, attribute `thermostatFanMode`)
+- **Cooling setpoint:** `setCoolingSetpoint`. Mysa has a single setpoint, so heating and cooling setpoints are always the same value
+- **Operating state** follows the mode (cooling, heating, fan only, idle when off), because the device doesn't report whether the compressor is running
+
+After updating from an older version, click **Initialize** on the device once so dashboards pick up the new mode and fan buttons.
 
 ### Custom Attributes
 
@@ -209,6 +220,11 @@ This integration is not affiliated with, endorsed by, or connected to Mysa Smart
 MIT License - See [LICENSE](LICENSE) for details.
 
 ## Version History
+
+### 2.7.0 (driver 2.5.0)
+- Mysa for AC (AC-V1): auto, cool, fan only and dry modes, fan speed (auto/low/medium/high/max) and cooling setpoint
+- Dashboards now get supported modes and fan modes as JSON, refreshed on Initialize
+- Baseboard and in-floor thermostats ignore unsupported modes (e.g. cool) with a warning instead of turning off
 
 ### 2.6.2 (driver 2.4.1)
 - Quieter logging: MQTT message receipts moved to debug; added descriptionText logging toggle.
